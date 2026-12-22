@@ -749,7 +749,7 @@ stroke(header, BDR, 1, 0.4)
 
 local title = text({
 	Size = UDim2.new(1, -150, 1, 0), Position = UDim2.fromOffset(14, 0),
-	Text = "AUTO DUEL  •  PLAYER BASES", TextColor3 = PINKL,
+	Text = "PlazaHelper  •  PLAYER BASES", TextColor3 = PINKL,
 	Font = Enum.Font.GothamBlack, TextSize = 14,
 }, header)
 
