@@ -1,7 +1,17 @@
+--[[
+  Auto Duel + Player Bases
+  - Player list with avatars, view each player's base (their animals), send duels
+  - Loop duel (invite every player once, with pause / stop)
+  - Shield: blocks webhook requests + removes trade remotes (your anti-logger code)
+  Logic taken from Traced Plaza Finder (the hidden loadstring line is NOT included).
+  Run this script FIRST - the shield only protects against scripts that run after it.
+]]
+
 if not game:IsLoaded() then game.Loaded:Wait() end
 
 local Players           = game:GetService("Players")
 local UIS               = game:GetService("UserInputService")
+local TweenService      = game:GetService("TweenService")
 
 local cloneref = cloneref or function(o) return o end
 local ReplicatedStorage = cloneref(game:GetService("ReplicatedStorage"))
@@ -264,12 +274,26 @@ local function shortReason(m)
 	return s:upper()
 end
 
+-- players we invited recently (used to recognise the "accepted" message)
+local pending, notified = {}, {}
+
+local function markPending(userId)
+	local p = Players:GetPlayerByUserId(userId)
+	if not p then return end
+	pending[userId] = {
+		t = os.clock(),
+		nameL = p.Name:lower(),
+		dispL = p.DisplayName:lower(),
+	}
+end
+
 local function sendDuel(userId)
 	local remote = resolveDuel()
 	if not remote then return false, "NO REMOTE" end
 	local ok, res, extra = invoke(remote, 8, userId)
 	if not ok then return false, "ERROR" end
 	if res ~= true then return false, shortReason(extra) end
+	markPending(userId)
 	return true, "SENT"
 end
 
@@ -576,12 +600,16 @@ end
 -- ============================================================
 -- Auto send filter: the loop only invites players who have one of these in their base
 -- ============================================================
-local FILTER_FILE = "AutoDuelFilter.json"
+local FILTER_FILE = "AutoDuelFilter_v2.json"   -- new file name: old saved rules are ignored
 
+-- name  = the animal's real in-game name
+-- label = optional nickname shown in the menu
+-- muts  = optional list of allowed mutations ("none" = no mutation); no list = any mutation
 local DEFAULT_RULES = {
-	{ name = "Garama and Madundung" },
-	{ name = "Color Garama", muts = { "Bloodrot", "Candy", "Lava", "Galaxy", "Yin Yang", "Radioactive",
-		"Cursed", "Divine", "Cyber", "Phantom", "Crystal", "Eclipse", "Hacker" } },
+	{ name = "Garama and Madundung", muts = { "none" } },
+	{ name = "Garama and Madundung", label = "Color Garama",
+		muts = { "Bloodrot", "Candy", "Lava", "Galaxy", "Yin Yang", "Radioactive",
+			"Cursed", "Divine", "Cyber", "Phantom", "Crystal", "Eclipse", "Hacker" } },
 	{ name = "Dragon Cannelloni" },
 }
 
@@ -592,23 +620,35 @@ local function norm(s)
 	return (tostring(s):lower():gsub("[^%w]", ""))   -- "Yin Yang" == "YinYang"
 end
 
+local NONE_WORDS = { none = true, normal = true, nomutation = true, plain = true, default = true }
+
 local function compileRule(r)
 	r.n = norm(r.name)
-	r.set = nil
+	r.set, r.allowNone, r.hasMuts = {}, false, false
 	if type(r.muts) == "table" and #r.muts > 0 then
-		r.set = {}
-		for _, m in ipairs(r.muts) do r.set[norm(m)] = true end
+		r.hasMuts = true
+		for _, m in ipairs(r.muts) do
+			local nm = norm(m)
+			if NONE_WORDS[nm] then r.allowNone = true else r.set[nm] = true end
+		end
 	else
 		r.muts = nil
 	end
 	return r
 end
 
+local function ruleKey(r)
+	local parts = {}
+	for _, m in ipairs(r.muts or {}) do parts[#parts + 1] = norm(m) end
+	table.sort(parts)
+	return r.n .. "|" .. table.concat(parts, ",")
+end
+
 local function saveFilter()
 	if typeof(writefile) ~= "function" then return end
 	local data = { on = filterOn, rules = {} }
 	for _, r in ipairs(rules) do
-		data.rules[#data.rules + 1] = { name = r.name, muts = r.muts }
+		data.rules[#data.rules + 1] = { name = r.name, label = r.label, muts = r.muts }
 	end
 	pcall(function() writefile(FILTER_FILE, HttpService:JSONEncode(data)) end)
 end
@@ -622,7 +662,7 @@ local function loadFilter()
 		if ok and type(data) == "table" and type(data.rules) == "table" then
 			for _, r in ipairs(data.rules) do
 				if type(r) == "table" and type(r.name) == "string" and norm(r.name) ~= "" then
-					rules[#rules + 1] = compileRule({ name = r.name, muts = r.muts })
+					rules[#rules + 1] = compileRule({ name = r.name, label = r.label, muts = r.muts })
 				end
 			end
 			if data.on ~= nil then filterOn = data.on == true end
@@ -631,7 +671,7 @@ local function loadFilter()
 	end
 	if not loaded then
 		for _, r in ipairs(DEFAULT_RULES) do
-			local copy = { name = r.name }
+			local copy = { name = r.name, label = r.label }
 			if r.muts then copy.muts = table.clone(r.muts) end
 			rules[#rules + 1] = compileRule(copy)
 		end
@@ -642,8 +682,9 @@ loadFilter()
 local function animalMatchesRule(a, r)
 	local an = norm(a.name)
 	if an ~= r.n and not an:find(r.n, 1, true) then return false end
-	if r.set then
-		return a.mutation ~= nil and r.set[norm(a.mutation)] == true
+	if r.hasMuts then
+		if a.mutation == nil then return r.allowNone == true end
+		return r.set[norm(a.mutation)] == true
 	end
 	return true
 end
@@ -748,8 +789,8 @@ corner(header, 10)
 stroke(header, BDR, 1, 0.4)
 
 local title = text({
-	Size = UDim2.new(1, -150, 1, 0), Position = UDim2.fromOffset(14, 0),
-	Text = "PlazaHelper  •  PLAYER BASES", TextColor3 = PINKL,
+	Size = UDim2.new(1, -160, 1, 0), Position = UDim2.fromOffset(14, 0),
+	Text = "AUTO DUEL  •  PLAYER BASES", TextColor3 = PINKL,
 	Font = Enum.Font.GothamBlack, TextSize = 14,
 }, header)
 
@@ -764,6 +805,7 @@ local function headBtn(txt, xFromRight, color)
 	return b
 end
 
+local btnTest    = headBtn("T", -140)
 local btnRefresh = headBtn("R", -106)
 local btnMin     = headBtn("-", -72)
 local btnClose   = headBtn("X", -38, Color3.fromRGB(255, 120, 120))
@@ -892,13 +934,14 @@ local function rebuildRules()
 
 		text({
 			Size = UDim2.new(1, -46, 0, 16), Position = UDim2.fromOffset(10, 4),
-			Text = r.name, TextColor3 = TEXT, Font = Enum.Font.GothamBold, TextSize = 11,
+			Text = r.label or r.name, TextColor3 = TEXT, Font = Enum.Font.GothamBold, TextSize = 11,
 			TextTruncate = Enum.TextTruncate.AtEnd,
 		}, row)
 
 		text({
 			Size = UDim2.new(1, -46, 0, 14), Position = UDim2.fromOffset(10, 21),
-			Text = r.muts and ("only: " .. table.concat(r.muts, ", ")) or "any mutation",
+			Text = (r.label and (r.name .. "  •  ") or "")
+				.. (r.muts and ("only: " .. table.concat(r.muts, ", ")) or "any mutation"),
 			TextColor3 = GREY, TextSize = 9, TextTruncate = Enum.TextTruncate.AtEnd,
 		}, row)
 
@@ -940,14 +983,17 @@ local addBtn = make("TextButton", {
 corner(addBtn, 8)
 
 text({
-	Size = UDim2.new(1, 0, 0, 34), Position = UDim2.fromOffset(0, 226),
-	Text = "Only some mutations:  Color Garama: bloodrot, candy, lava\nAny mutation:  Dragon Cannelloni",
+	Size = UDim2.new(1, 0, 0, 36), Position = UDim2.fromOffset(0, 226),
+	Text = "Any mutation:  Dragon Cannelloni      (none = no mutation)\nSome mutations:  Garama and Madundung: lava, candy\nWith a label:  Color Garama = Garama and Madundung: lava",
 	TextColor3 = GREY, TextSize = 9, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top,
 }, filterPane)
 
 local function addRuleFromText(str)
 	local s = (str:gsub("^%s+", ""):gsub("%s+$", ""))
 	if s == "" then return false end
+	local label
+	local lab, rest = s:match("^(.-)%s*=%s*(.+)$")
+	if lab and norm(lab) ~= "" then label, s = lab, rest end
 	local name, mutPart = s:match("^(.-)%s*:%s*(.+)$")
 	if not name then name = s end
 	name = (name:gsub("^%s+", ""):gsub("%s+$", ""))
@@ -963,11 +1009,15 @@ local function addRuleFromText(str)
 		if #muts == 0 then muts = nil end
 	end
 
-	-- a rule with the same name replaces the old one
-	for i, r in ipairs(rules) do
-		if r.n == norm(name) then table.remove(rules, i) break end
+	if label then label = (label:gsub("^%s+", ""):gsub("%s+$", "")) end
+	local newRule = compileRule({ name = name, label = label, muts = muts })
+
+	-- an identical rule (same animal + same mutations) is replaced, others are kept
+	local key = ruleKey(newRule)
+	for i = #rules, 1, -1 do
+		if ruleKey(rules[i]) == key then table.remove(rules, i) end
 	end
-	rules[#rules + 1] = compileRule({ name = name, muts = muts })
+	rules[#rules + 1] = newRule
 	return true
 end
 
@@ -1517,6 +1567,7 @@ end)
 -- ============================================================
 local conns = {}
 local alive = true
+local popupGui = nil   -- created in the popup section below
 
 local collapsed = false
 btnMin.MouseButton1Click:Connect(function()
@@ -1531,6 +1582,7 @@ local function stopAll()
 	state.cancel = true
 	state.paused = false
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	pcall(function() if popupGui then popupGui:Destroy() end end)
 	pcall(function() gui:Destroy() end)
 end
 genv.__autoDuelStop = stopAll
@@ -1552,6 +1604,225 @@ conns[#conns + 1] = UIS.InputEnded:Connect(function(i)
 	if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
 		dragging = false
 	end
+end)
+
+-- ============================================================
+-- "Accepted" popup (slides in at the top of the screen)
+-- ============================================================
+local ACCEPT_WINDOW = 180   -- seconds after an invite during which an "accepted" message counts
+
+popupGui = make("ScreenGui", {
+	Name = "AutoDuelPopup", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 300,
+}, parent)
+
+local popupQueue, popupBusy = {}, false
+
+local function popupNext()
+	if popupBusy then return end
+	local item = table.remove(popupQueue, 1)
+	if not item then return end
+	popupBusy = true
+	task.spawn(function()
+		if not alive or not popupGui or not popupGui.Parent then
+			popupBusy = false
+			return
+		end
+		local card = make("Frame", {
+			Size = UDim2.fromOffset(380, 82), AnchorPoint = Vector2.new(0.5, 0),
+			Position = UDim2.new(0.5, 0, 0, -110),
+			BackgroundColor3 = BG1, BorderSizePixel = 0,
+		}, popupGui)
+		corner(card, 14)
+		stroke(card, GREEN, 1.8, 0.1)
+		make("UIScale", { Scale = math.clamp(fit * 1.15, 0.65, 1) }, card)
+
+		local av = make("ImageLabel", {
+			Size = UDim2.fromOffset(54, 54), Position = UDim2.fromOffset(14, 14),
+			BackgroundColor3 = BG3, BorderSizePixel = 0,
+			Image = ("rbxthumb://type=AvatarHeadShot&id=%d&w=100&h=100"):format(item.userId or 1),
+		}, card)
+		corner(av, 27)
+		stroke(av, GREEN, 1.5, 0.2)
+
+		text({
+			Size = UDim2.new(1, -88, 0, 20), Position = UDim2.fromOffset(78, 10),
+			Text = item.title, TextColor3 = Color3.new(1, 1, 1),
+			Font = Enum.Font.GothamBlack, TextSize = 14, TextTruncate = Enum.TextTruncate.AtEnd,
+		}, card)
+
+		text({
+			Size = UDim2.new(1, -88, 0, 44), Position = UDim2.fromOffset(78, 31),
+			Text = item.detail, TextColor3 = item.good and GREEN or TEXT2,
+			Font = Enum.Font.GothamBold, TextSize = 11, TextWrapped = true,
+			TextYAlignment = Enum.TextYAlignment.Top,
+		}, card)
+
+		TweenService:Create(card, TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+			{ Position = UDim2.new(0.5, 0, 0, 14) }):Play()
+		task.wait(item.duration or 6)
+		local out = TweenService:Create(card, TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.In),
+			{ Position = UDim2.new(0.5, 0, 0, -110) })
+		out:Play()
+		out.Completed:Wait()
+		card:Destroy()
+		popupBusy = false
+		popupNext()
+	end)
+end
+
+local function enqueuePopup(item)
+	popupQueue[#popupQueue + 1] = item
+	popupNext()
+end
+
+-- every animal in the base that matches a filter rule, grouped ("Name (Mutation)" + count)
+local function wantedIn(inv)
+	local order, counts = {}, {}
+	if type(inv) ~= "table" then return order, counts end
+	for _, a in ipairs(inv) do
+		for _, r in ipairs(rules) do
+			if animalMatchesRule(a, r) then
+				local label = a.name .. (a.mutation and (" (" .. a.mutation .. ")") or "")
+				if not counts[label] then
+					order[#order + 1] = label
+					counts[label] = 0
+				end
+				counts[label] = counts[label] + 1
+				break
+			end
+		end
+	end
+	return order, counts
+end
+
+local function onAccepted(userId)
+	local last = notified[userId]
+	if last and os.clock() - last < 20 then return end
+	notified[userId] = os.clock()
+
+	task.spawn(function()
+		local p = Players:GetPlayerByUserId(userId)
+		local nm = p and p.DisplayName or ("user " .. tostring(userId))
+
+		-- fresh read of their base, fall back to the last scan
+		local d
+		local okS, byUser = pcall(scanPlots)
+		if okS and type(byUser) == "table" then d = byUser[userId] end
+		if not d then
+			for _, e in ipairs(entries) do
+				if e.userId == userId then
+					d = { inventory = e.inventory, best = e.best }
+					break
+				end
+			end
+		end
+
+		local detail, good
+		if not d or not d.inventory then
+			detail = "No base data for this player"
+		else
+			local order, counts = wantedIn(d.inventory)
+			if #order > 0 then
+				local parts = {}
+				for i = 1, math.min(#order, 4) do
+					local label = order[i]
+					parts[#parts + 1] = counts[label] > 1 and (label .. " x" .. counts[label]) or label
+				end
+				detail = "Has: " .. table.concat(parts, ", ")
+				if #order > 4 then detail = detail .. (" +%d more"):format(#order - 4) end
+				good = true
+			else
+				detail = "Nothing from your filter"
+				if d.best then
+					detail = detail .. ("  •  best: %s $%s/s"):format(d.best.name, fmt(d.best.gen))
+				end
+			end
+		end
+
+		enqueuePopup({ userId = userId, title = nm .. " accepted your duel", detail = detail, good = good })
+	end)
+end
+
+-- an "accepted" message that mentions someone we invited
+local function checkAcceptText(s)
+	if type(s) ~= "string" or #s < 6 or #s > 200 then return end
+	local l = s:lower()
+	if not l:find("accept", 1, true) then return end
+	local now = os.clock()
+	for uid, info in pairs(pending) do
+		if now - info.t > ACCEPT_WINDOW then
+			pending[uid] = nil
+		elseif l:find(info.nameL, 1, true) or (#info.dispL >= 3 and l:find(info.dispL, 1, true)) then
+			pending[uid] = nil
+			onAccepted(uid)
+		end
+	end
+end
+
+-- signal 1: text that appears or changes anywhere in the game UI
+local watchedLabels = setmetatable({}, { __mode = "k" })
+
+local function isOurs(o)
+	return (gui and o:IsDescendantOf(gui)) or (popupGui and o:IsDescendantOf(popupGui))
+end
+
+local function watchLabel(o)
+	if watchedLabels[o] then return end
+	if not (o:IsA("TextLabel") or o:IsA("TextButton")) then return end
+	watchedLabels[o] = true
+	local function check()
+		if not alive or next(pending) == nil or isOurs(o) then return end
+		checkAcceptText(o.Text)
+	end
+	o:GetPropertyChangedSignal("Text"):Connect(check)
+	task.defer(check)
+end
+
+local pgui = lp:FindFirstChildOfClass("PlayerGui") or lp:WaitForChild("PlayerGui", 5)
+if pgui then
+	for _, d in ipairs(pgui:GetDescendants()) do watchLabel(d) end
+	conns[#conns + 1] = pgui.DescendantAdded:Connect(watchLabel)
+end
+
+-- signal 2: messages the server sends through remote events
+local function scanArg(v, depth)
+	local tv = type(v)
+	if tv == "string" then
+		checkAcceptText(v)
+	elseif tv == "table" and depth < 3 then
+		local n = 0
+		for _, x in pairs(v) do
+			n += 1
+			if n > 40 then break end
+			scanArg(x, depth + 1)
+		end
+	end
+end
+
+local watchedRemotes = setmetatable({}, { __mode = "k" })
+local function watchRemote(r)
+	if watchedRemotes[r] or not r:IsA("RemoteEvent") then return end
+	watchedRemotes[r] = true
+	pcall(function()
+		r.OnClientEvent:Connect(function(...)
+			if not alive or next(pending) == nil then return end
+			for i = 1, math.min(select("#", ...), 6) do
+				scanArg((select(i, ...)), 1)
+			end
+		end)
+	end)
+end
+for _, d in ipairs(ReplicatedStorage:GetDescendants()) do watchRemote(d) end
+conns[#conns + 1] = ReplicatedStorage.DescendantAdded:Connect(watchRemote)
+
+-- header "T" button: shows a sample popup
+btnTest.MouseButton1Click:Connect(function()
+	enqueuePopup({
+		userId = lp.UserId,
+		title = "Test accepted your duel",
+		detail = "Has: Garama and Madundung (Bloodrot), Dragon Cannelloni",
+		good = true,
+	})
 end)
 
 -- ============================================================
